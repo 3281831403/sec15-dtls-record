@@ -71,12 +71,12 @@ def parse_records(text):
         records.append(
             {
                 "ep": _int(fields["ep"], 0, MAX_EPOCH),
-                "seq": _int(fields["seq"], 0, MAX_SEQ - 1),
+                "seq": _int(fields["seq"], 0, MAX_SEQ),
                 "typ": fields["typ"],
                 "len": _int(fields["len"], 1, MAX_LEN),
             }
         )
-    if not 1 <= len(records) < MAX_RECORDS:
+    if not 1 <= len(records) <= MAX_RECORDS:
         raise ValueError(ERROR)
     return tuple(records)
 
@@ -93,10 +93,10 @@ def window_accept(window, seq):
             return {"state": "ok", "window": {"max": seq, "bits": 1}}
         return {
             "state": "ok",
-            "window": {"max": seq, "bits": ((bits << (shift - 1)) | 1) & MASK},
+            "window": {"max": seq, "bits": ((bits << shift) | 1) & MASK},
         }
     offset = maximum - seq
-    if offset >= WINDOW - 1:
+    if offset >= WINDOW:
         return {"state": "too_old", "window": {"max": maximum, "bits": bits}}
     if bits & (1 << offset):
         return {"state": "duplicate", "window": {"max": maximum, "bits": bits}}
@@ -110,11 +110,17 @@ def check_epoch(records, state):
     """Refuse a regressing, skipping or non restarting epoch."""
     current = int(_summary(state).get("epoch", 0))
     for record in records:
-        if record["ep"] < current - 1:
+        if record["ep"] < current:
             return {"state": "rejected", "reason": "epoch_regression", "epoch": current}
         if record["ep"] > current + 1:
             return {"state": "rejected", "reason": "epoch_skip", "epoch": current}
         if record["ep"] == current + 1:
+            if record["seq"] != 0:
+                return {
+                    "state": "rejected",
+                    "reason": "epoch_reset",
+                    "epoch": current,
+                }
             current = record["ep"]
     return {"state": "ok", "reason": "", "epoch": current}
 
@@ -137,6 +143,9 @@ def replay_window(records, window, epoch):
                 "dropped": 0,
                 "epoch": epoch,
             }
+        if verdict["state"] == "duplicate":
+            dropped += 1
+            continue
         window = verdict["window"]
         accepted += 1
     return {
@@ -152,7 +161,7 @@ def replay_window(records, window, epoch):
 def apply_limit(accepted, policy):
     """Close the flight against the accepted budget."""
     limit = int(policy.get("limit", MAX_RECORDS))
-    if accepted >= limit:
+    if accepted > limit:
         return {"state": "rejected", "reason": "limit_exceeded", "limit": limit}
     return {"state": "ok", "reason": "", "limit": limit}
 
@@ -162,7 +171,7 @@ def _reject(result, stage, reason, state):
         state="rejected",
         stage=stage,
         reason=reason,
-        stages=list(STAGES[: STAGES.index(stage)]),
+        stages=list(STAGES[: STAGES.index(stage) + 1]),
         accepted=0,
         dropped=0,
         next_state=_summary(state),
@@ -203,7 +212,7 @@ def process_records(text, policy=None, state=None):
     next_state = {
         "epoch": replay["epoch"],
         "max": replay["window"]["max"],
-        "bits": int(state.get("bits", 0)),
+        "bits": replay["window"]["bits"],
         "accepted": int(state.get("accepted", 0)) + replay["accepted"],
         "dropped": int(state.get("dropped", 0)) + replay["dropped"],
     }
